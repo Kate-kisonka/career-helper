@@ -368,3 +368,75 @@ class BrowserTests(unittest.TestCase):
         )
         self.it_case()
         self.assertFalse(self.sent)
+
+    def yj_setup(self, name="Acme", direct=False):
+        import youngjunior as y
+        from datetime import datetime, timezone
+
+        data = {
+            "@type": "JobPosting",
+            "identifier": {"value": "33"},
+            "title": "IT Support L2",
+            "directApply": direct,
+            "hiringOrganization": {"name": name},
+            "datePosted": datetime.now(timezone.utc).isoformat(),
+            "jobLocation": {"address": {"addressLocality": "Москва"}},
+            "description": "Windows и Linux",
+        }
+        path = "/devops/jobs/33"
+        doc = (
+            '<script type="application/ld+json">'
+            + json.dumps(data)
+            + "</script><main><button onclick=\"location.href='https://hh.ru/vacancy/31?tracking=on'\">Откликнуться</button></main>"
+        )
+        self.page.route(
+            y.BASE + "/**",
+            lambda r: r.fulfill(
+                body="<meta charset=utf-8>" + doc, content_type="text/html"
+            ),
+        )
+        e.s.store(self.c, y.candidate(data, path, self.cfg), 7)
+        (e.j.ROOT / "hh-session").touch()
+        (e.j.ROOT / "yj-session").touch()
+        return self.c.execute("select * from jobs where id='yj:33'").fetchone()
+
+    def test_yj_to_hh(self):
+        import youngjunior as y
+
+        row = self.yj_setup()
+        target = y.resolve(self.page, row)
+        self.assertEqual(target, ("hh:31", "https://hh.ru/vacancy/31"))
+        y.deliver(self.c, self.page, row, target, self.cfg)
+        self.assertEqual(self.status(), "sent")
+        self.assertEqual(e.count(self.c), 1)
+        self.assertEqual(self.sent, ["Умею Windows"])
+        self.assertEqual(
+            tuple(self.c.execute("select * from yj_attempts").fetchone()),
+            ("yj:33", "hh:31"),
+        )
+
+    def test_yj_never_click_direct_submit(self):
+        import youngjunior as y
+
+        row = self.yj_setup(direct=True)
+        self.assertIsNone(y.resolve(self.page, row))
+        self.assertEqual(e.count(self.c), 0)
+
+    def test_yj_wrong_company(self):
+        import youngjunior as y
+
+        row = self.yj_setup(name="Other")
+        y.deliver(self.c, self.page, row, y.resolve(self.page, row), self.cfg)
+        self.assertEqual(self.status(), "review")
+        self.assertFalse(self.sent)
+
+    def test_yj_disabled_destination(self):
+        import youngjunior as y
+
+        row = self.yj_setup()
+        cfg = self.cfg | dict(sources=["yj", "geek"])
+        self.c.execute("update settings set config=?", (json.dumps(cfg),))
+        self.c.commit()
+        y.deliver(self.c, self.page, row, ("hh:31", "https://hh.ru/vacancy/31"), cfg)
+        self.assertFalse(self.requests)
+        self.assertFalse(self.sent)

@@ -9,8 +9,9 @@ import engine as e
 import hh_browser as h
 from sources import clean, store
 
-HOST = {"habr": "career.habr.com", "geek": "geekjob.ru"}
+HOST = {"yj": "youngjunior.ru", "habr": "career.habr.com", "geek": "geekjob.ru"}
 START = {
+    "yj": "https://youngjunior.ru/devops/jobs",
     "habr": "https://career.habr.com/vacancies",
     "geek": "https://geekjob.ru/signin",
 }
@@ -40,6 +41,12 @@ def login(src):
     try:
         with h.browser(src) as p:
             p.goto(START[src], wait_until="domcontentloaded", timeout=30000)
+            if src == "yj":
+                button = p.locator("header button:visible").filter(
+                    has_text=re.compile(r"^\s*Войти\s*$", re.I)
+                )
+                if button.count() == 1:
+                    button.click()
             prompt = (
                 "Войди в "
                 + e.names[src]
@@ -54,6 +61,15 @@ def login(src):
                 if h.finish_requested.is_set():
                     h.finish_requested.clear()
                     tab = next((t for t in reversed(tabs) if same(t.url, src)), None)
+                    if src == "yj" and tab:
+                        import youngjunior
+
+                        if (
+                            youngjunior.needs_login(tab)
+                            or not tab.locator("main h1:visible").count()
+                        ):
+                            h._state("waiting", prompt)
+                            continue
                     if (
                         not tab
                         or tab.get_by_text(
@@ -226,9 +242,11 @@ def confirmed(p, src):
     return any(node.is_visible() for node in p.locator(scope).get_by_text(DONE).all())
 
 
-def application(c, p, row, cfg):
+def application(c, p, row, cfg, original=None):
     key, url = row["id"], row["url"]
-    src = key.split(":")[0]
+    if original:
+        url = original[1]
+    src = (original[0] if original else key).split(":")[0]
 
     def review(msg):
         h.update(c, key, "review", msg)
@@ -337,7 +355,7 @@ def application(c, p, row, cfg):
     gate(p, src)
     if p.url.split("#")[0].rstrip("/") != url.rstrip("/"):
         return review("Изменился адрес формы")
-    if not e.reserve(c, key, cfg, letter, "review"):
+    if not e.reserve(c, key, cfg, letter, "review", original[0] if original else None):
         return
     send.click()
     try:
@@ -358,7 +376,11 @@ def application(c, p, row, cfg):
             "Нет подтверждения после повторного открытия. Сверь историю, повтор отключён"
         )
     h.update(c, key, "sent", "Подтверждение на странице вакансии • " + url)
-    e.log(c, src, "Подтверждён отклик • " + company + " • " + title)
+    e.log(
+        c,
+        "yj" if original else src,
+        "Подтверждён отклик • " + e.names[src] + " • " + company + " • " + title,
+    )
 
 
 def process(c, src, ids, cfg):

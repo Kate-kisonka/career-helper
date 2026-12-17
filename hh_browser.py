@@ -10,7 +10,12 @@ from playwright.sync_api import (
 import engine as e
 
 lock = threading.Lock()
-locks = {"hh": lock, "habr": threading.Lock(), "geek": threading.Lock()}
+locks = {
+    "hh": lock,
+    "yj": threading.Lock(),
+    "habr": threading.Lock(),
+    "geek": threading.Lock(),
+}
 BASE = "https://hh.ru"
 APPLIED = re.compile(
     r"^(Вы откликнулись|Вы уже откликались|Отклик отправлен|Вы уже откликнулись|Вы откликались|Вы отправили отклик)(?:[.! ]|$)",
@@ -417,9 +422,9 @@ def applied(p):
     return p.get_by_text(APPLIED).first.is_visible()
 
 
-def respond(c, p, key, v, cfg):
+def respond(c, p, key, v, cfg, original=None):
     region_guard(p)
-    num = key.split(":")[1]
+    num = (original or key).split(":")[1]
     url = BASE + "/vacancy/" + num
     if applied(p):
         update(c, key, "existing", "HH показывает прежний отклик")
@@ -485,7 +490,7 @@ def respond(c, p, key, v, cfg):
     if button.count() != 1 or not button.is_enabled():
         return review("Форма требует проверки")
     check(p)
-    if not e.reserve(c, key, cfg, letter, "queued"):
+    if not e.reserve(c, key, cfg, letter, "review" if original else "queued", original):
         return
     button.click()
     try:
@@ -497,7 +502,7 @@ def respond(c, p, key, v, cfg):
     if urlsplit(p.url).path.rstrip("/") != "/vacancy/" + num or not applied(p):
         raise Halt("Отклик не подтверждён на странице вакансии. Отправка остановлена")
     update(c, key, "sent", "HH • подтверждено при повторном открытии " + url)
-    e.log(c, "hh", "Подтверждён отклик " + num)
+    e.log(c, "yj" if original else "hh", "Подтверждён отклик HH " + num)
 
 
 def run(c, cfg, p):

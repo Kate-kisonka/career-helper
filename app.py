@@ -50,7 +50,7 @@ class Handler(BaseHTTPRequestHandler):
 
             self.reply(
                 dict(
-                    version="0.4.5",
+                    version="0.4.6",
                     config=e.config(c),
                     login=hh.status(),
                     names=e.names,

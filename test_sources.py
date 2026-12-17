@@ -77,7 +77,7 @@ class HabrCampaign(unittest.TestCase):
         c.commit()
         self.assertTrue(self.e.init())
         self.assertEqual(
-            self.e.config(c), cfg | {"sources": ["hh", "mail", "habr", "geek"]}
+            self.e.config(c), cfg | {"sources": ["hh", "mail", "habr", "geek", "yj"]}
         )
         c.execute("update settings set config=?", (json.dumps(cfg),))
         c.commit()
@@ -85,7 +85,9 @@ class HabrCampaign(unittest.TestCase):
         self.assertEqual(self.e.config(c), cfg)
 
     def test_habr_search(self):
-        cfg = self.e.config(self.c) | dict(words="Linux", exclude="ACME", minimum=100000)
+        cfg = self.e.config(self.c) | dict(
+            words="Linux", exclude="ACME", minimum=100000
+        )
 
         def item(
             i, title="Инженер технической поддержки", city="Москва", company="Test"

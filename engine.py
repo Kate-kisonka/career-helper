@@ -12,6 +12,7 @@ names = {
     "hh": "hh.ru",
     "habr": "Хабр Карьера",
     "geek": "GeekJob",
+    "yj": "Young&Junior",
     "sj": "SuperJob",
     "remotive": "Remotive",
     "mail": "Почтовые подписки",
@@ -29,7 +30,7 @@ defaults = dict(
     minimum=j.MIN_NET,
     skills=env("SKILLS", ""),
     letter=env("LETTER", ""),
-    sources=["hh", "habr", "geek"],
+    sources=["hh", "habr", "geek", "yj"],
 )
 
 
@@ -55,6 +56,14 @@ def init():
             if "geek" not in cfg["sources"]:
                 cfg["sources"].append("geek")
             c.execute("update settings set config=? where id=1", (json.dumps(cfg),))
+        c.execute(
+            "create table if not exists yj_attempts(origin text primary key, target text unique)"
+        )
+        if c.execute("insert or ignore into migrations values('yj-046')").rowcount:
+            cfg = config(c)
+            if "yj" not in cfg["sources"]:
+                cfg["sources"].append("yj")
+                c.execute("update settings set config=? where id=1", (json.dumps(cfg),))
         c.commit()
         return bool(fresh)
 
@@ -180,7 +189,12 @@ def scan(src, cfg):
                 days=7, pages=1, rss_url="https://career.habr.com/vacancies/rss"
             )
             ids = []
-            if src == "geek":
+            if src == "yj":
+                import youngjunior
+
+                log(c, src, "Проверяю вакансии и стажировки…")
+                msg = youngjunior.discover(c, a, cfg, stop, ids)
+            elif src == "geek":
                 import it_boards
 
                 msg = it_boards.geek_search(c, a, cfg, ids)
@@ -236,11 +250,14 @@ def scan(src, cfg):
                 else type(e).__name__
             )
         log(c, src, msg)
-        if src in ("habr", "geek") and not msg.startswith("Ошибка"):
+        if src in ("habr", "geek", "yj") and not msg.startswith("Ошибка"):
             import it_boards, hh_browser
 
             try:
-                it_boards.process(c, src, ids, cfg)
+                if src == "yj":
+                    youngjunior.process(c, cfg, ids)
+                else:
+                    it_boards.process(c, src, ids, cfg)
             except Exception as ex:
                 c.rollback()
                 log(
@@ -353,7 +370,7 @@ def ready(src):
         import hh_browser
 
         return hh_browser.linked()
-    if src in ("habr", "geek"):
+    if src in ("habr", "geek", "yj"):
         import it_boards
 
         return it_boards.linked(src)
@@ -414,7 +431,7 @@ def worker():
         wake.wait(cfg["minutes"] * 60)
 
 
-def reserve(c, key, cfg, letter, expected):
+def reserve(c, key, cfg, letter, expected, original=None):
     """The daily cap and duplicate check apply across all workers."""
     c.execute("begin immediate")
     row = c.execute(
@@ -431,7 +448,27 @@ def reserve(c, key, cfg, letter, expected):
     ):
         c.rollback()
         return False
+    if c.execute(
+        "select 1 from jobs j join yj_attempts a on a.origin=j.id where j.status='uncertain' and a.target like ?",
+        ((original or key).split(":")[0] + ":%",),
+    ).fetchone():
+        c.rollback()
+        return False
     if c.execute("select 1 from attempts where id=?", (key,)).fetchone():
+        c.rollback()
+        return False
+    if c.execute(
+        "select 1 from yj_attempts where target=?", (original or key,)
+    ).fetchone() or (
+        original
+        and (
+            c.execute("select 1 from attempts where id=?", (original,)).fetchone()
+            or c.execute(
+                "select 1 from jobs where id=? and (status!='queued' and not (status='review' and proof=''))",
+                (original,),
+            ).fetchone()
+        )
+    ):
         c.rollback()
         return False
     pair = norm(row["company"]) + "|" + norm(row["title"])
@@ -448,6 +485,8 @@ def reserve(c, key, cfg, letter, expected):
         )
         c.commit()
         return False
+    if original:
+        c.execute("insert into yj_attempts values(?,?)", (key, original))
     c.execute("insert into attempts values(?,?,?)", (key, now(), letter))
     c.execute(
         "update jobs set status='uncertain',proof='Попытка зарегистрирована. До подтверждения повтор отключён',updated=? where id=?",
