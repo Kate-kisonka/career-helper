@@ -151,10 +151,10 @@ def store(c, j, days):
         + ([] if co else ["Работодатель неизвестен"])
         + ([] if date else ["Дата неизвестна"])
     )
-    if j["id"].startswith("yj:"):
+    if j["id"].startswith(("yj:", "gm:", "remotive:")):
         notes += "\n" + date[:10] + " · " + area + "\n" + desc[:700]
     key = norm(co) + "|" + norm(title) if co else j["id"]
-    if j["id"].startswith(("habr:", "geek:", "yj:")):
+    if j["id"].startswith(("habr:", "geek:", "yj:", "gm:", "remotive:")):
         # A read-only listing must not consume the HH application slot.
         if c.execute("select 1 from jobs where dedup=?", (key,)).fetchone():
             return 0

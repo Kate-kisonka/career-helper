@@ -50,10 +50,11 @@ class Handler(BaseHTTPRequestHandler):
 
             self.reply(
                 dict(
-                    version="0.4.6",
+                    version="0.4.7",
                     config=e.config(c),
                     login=hh.status(),
                     names=e.names,
+                    attention={k: hh.blocked(k) for k in hh.locks if hh.blocked(k)},
                     ready=[k for k in e.names if e.ready(k)],
                     today=e.now()[:10],
                     attempts=e.count(c),
@@ -65,7 +66,7 @@ class Handler(BaseHTTPRequestHandler):
                         for src in e.names
                     },
                     jobs=rows(
-                        "select jobs.id,title,company,url,score,notes,status,updated,proof,message,attempts.at as attempted from jobs left join attempts using(id) order by updated desc"
+                        "select jobs.id,title,company,url,score,notes,status,updated,proof,message,attempts.at as attempted,o.link as original,o.detail as route,o.target as destination from jobs left join attempts using(id) left join originals o on o.origin=jobs.id order by updated desc"
                     ),
                     events=rows("select * from events order by rowid desc limit 80"),
                 )
@@ -186,4 +187,14 @@ if __name__ == "__main__":
             cfg = e.config(c)
             if not cfg["active"]:
                 threading.Thread(target=e.scan, args=("habr", cfg), daemon=True).start()
-    server.serve_forever()
+    import signal
+
+    def finish(*args):
+        raise SystemExit
+
+    signal.signal(signal.SIGTERM, finish)
+    try:
+        server.serve_forever()
+    finally:
+        hh.shutdown()
+        server.server_close()

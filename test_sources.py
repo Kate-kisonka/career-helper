@@ -77,7 +77,8 @@ class HabrCampaign(unittest.TestCase):
         c.commit()
         self.assertTrue(self.e.init())
         self.assertEqual(
-            self.e.config(c), cfg | {"sources": ["hh", "mail", "habr", "geek", "yj"]}
+            self.e.config(c),
+            cfg | {"sources": ["hh", "mail", "habr", "geek", "yj", "gm"]},
         )
         c.execute("update settings set config=?", (json.dumps(cfg),))
         c.commit()

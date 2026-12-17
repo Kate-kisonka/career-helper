@@ -4,7 +4,7 @@
 #hhStatus{padding:12px 15px;border-radius:10px;background:#edf3fa;color:#244466}#hhStatus[data-phase=ok]{background:#e0f6e3;color:#145433}#hhStatus[data-phase=error],#hhStatus[data-phase=closed]{background:#fff0e3;color:#903706}#hhFinish{background:#bdf36a;color:#19352e}button:disabled{opacity:.55;cursor:default}
 #dispatch{background:#e5f2ff;border:1px solid #b0d1ea}#dispatch[hidden]{display:none}#dispatch strong{display:block;margin-bottom:6px}#dispatch button{margin-top:12px;background:#17486a;color:white}#view section .stats{display:flex;gap:14px;flex-wrap:wrap;margin:12px 0;color:#425a74}.stats strong{color:#136040}.detail{margin:12px 0;line-height:1.5}#view section .proof{color:#12623f;font-weight:600}button:disabled{opacity:.55}#view section a{overflow-wrap:anywhere}#tabs{display:flex;flex-wrap:wrap}
 </style>
-<header><strong><i>↗</i> Job Agent</strong><small>Москва · МСК · 0.4.6</small></header><main>
+<header><strong><i>↗</i> Job Agent</strong><small>Москва · МСК · 0.4.7</small></header><main>
 <article><div class=row><div><small id=mode></small><h1 id=state></h1></div><button id=run></button></div><div class="row metrics" id=metrics></div><progress id=bar></progress><small id=quota></small></article>
 <section hidden id=dispatch></section><nav id=tabs></nav><div id=notice role=status></div>
 <div id=filters class=row><input id=q placeholder="Должность, компания или источник"><select id=status></select></div>
@@ -14,11 +14,10 @@
 <button type=button id=hhOpen onclick="post('login')">Войти в HH</button>
 <button type=button id=habrOpen onclick="post('login',{site:'habr'})">Войти в Хабр Карьеру</button>
 <button type=button id=geekOpen onclick="post('login',{site:'geek'})">Войти в GeekJob</button>
-<button type=button id=yjOpen onclick="post('login',{site:'yj'})">Войти в Young&amp;Junior</button>
 <button type=button id=hhFinish hidden onclick="post('login/finish')">Я вошла</button>
 <button type=button id=hhCancel hidden onclick="post('login/cancel')">Отменить вход</button>
 </div>
-<p><small>Для каждой площадки войди в окне агента, открой страницу вакансий и здесь нажми «Я вошла». Входы сохраняются отдельно. Для Young&amp;Junior войди через «Софи» и подключи исходную площадку (HH, Хабр или GeekJob). Проверка списка резюме HH отключена.</small></p><div id=sites></div>
+<p><small>Войди один раз на каждой площадке отправки и нажми «Я вошла». Окна можно свернуть. Сеансы сохраняются в отдельных профилях. Для Young&amp;Junior, getmatch и Remotive вход не нужен. Оригиналы ищутся на выбранных HH, Хабр Карьере и GeekJob. Проверка списка резюме HH отключена.</small></p><div id=sites></div>
 <label>Запросы для HH, Хабра и SuperJob через запятую<textarea id=words rows=3></textarea></label>
 <label>Исключить компании через запятую<textarea id=exclude></textarea></label>
 <div class=row><label>Минимум на руки, ₽ <input type=number id=minimum min=0 required></label><label>Интервал, мин <input id=minutes type=number min=1 max=1440 required></label></div>
@@ -26,7 +25,7 @@
 <h3>Отправка</h3><label>Лимит попыток в сутки <input id=limit type=number min=1 max=10000 required></label>
 <label>Подтверждённые навыки через запятую<textarea id=skills></textarea></label>
 <label>Шаблон письма · {title} — должность, {skills} — совпавшие навыки<textarea id=letter rows=4></textarea></label>
-<label><input id=auto type=checkbox> Автоматически отправлять резюме и письмо на подключённых HH, Хабр Карьере, GeekJob и SuperJob, включая найденные через Young&amp;Junior вакансии</label>
+<label><input id=auto type=checkbox> Автоматически отправлять резюме и письмо на подключённых HH, Хабр Карьере, GeekJob и SuperJob, включая проверенные совпадения с Young&amp;Junior, getmatch и Remotive</label>
 <small>Изменения применяются сразу к активной кампании, включая накопленную очередь. Пауза не отменяет запросы в пути.</small></section><button class=save>Сохранить</button></form>
 </main><script>
 const $=id=>document.getElementById(id),esc=x=>String(x??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
@@ -42,7 +41,8 @@ function showLogin(){
  const x=D.login, pending=x.busy
  $('hhStatus').dataset.phase=x.phase
  $('hhStatus').textContent=(x.message?D.names[x.site]+' · '+x.message+'\n':'')+'Сохранённые подключения — '+(D.ready.map(k=>D.names[k]).join(', ')||'нет')
- for(let k of ['hh','habr','geek','yj']){$(k+'Open').hidden=pending;$(k+'Open').disabled=D.config.active}
+ for(const [site,reason] of Object.entries(D.attention))$('hhStatus').textContent+='\n'+D.names[site]+' · '+reason
+ for(let k of ['hh','habr','geek']){$(k+'Open').hidden=pending;$(k+'Open').disabled=D.config.active}
  $('hhFinish').hidden=$('hhCancel').hidden=!pending
  $('hhFinish').disabled=x.phase!=='waiting'
  $('run').disabled=pending && !D.config.active
@@ -58,20 +58,22 @@ function render(){
  $('bar').max=c.limit;$('bar').value=D.attempts;$('quota').textContent='Сегодня использовано '+D.attempts+' из '+c.limit+' попыток'
  $('tabs').innerHTML=['Вакансии','Источники','Журнал','Настройки'].map((t,i)=>'<button class="'+(i===page?'on':'')+'" onclick="tab('+i+')">'+t+'</button>').join('')
  $('filters').style.display=page?'none':'flex';$('settings').hidden=page!==3
- const eligible=c.sources.filter(k=>D.ready.includes(k)&&(k!=='yj'||c.sources.some(src=>['hh','habr','geek'].includes(src)&&D.ready.includes(src)))), enabled=eligible.map(k=>D.names[k]).join(', ')
+ const eligible=c.sources.filter(k=>D.ready.includes(k)), enabled=eligible.map(k=>D.names[k]).join(', ')
  const last=jobs.find(x=>x.status==='sent')
  $('dispatch').hidden=page===3
  let msg=!eligible.length?'Для отправки подключи выбранную площадку в настройках.':D.attempts>=c.limit?'Дневной лимит попыток исчерпан. Сброс в 00:00 МСК.':!c.auto?'Включён только поиск. Автоотклики выключены.':!c.active?'Отправка на паузе.':'Режим автооткликов включён. Подтверждения появятся после ответа площадки.'
  $('dispatch').innerHTML='<strong>'+msg+'</strong>'+(enabled?'Подключены среди выбранных — '+esc(enabled)+'<br>':'')+(last?'Последнее подтверждение · '+esc(last.updated.slice(0,16).replace('T',' ')+' МСК · '+last.company+' · '+last.title):'Подтверждённых отправок в базе пока нет.')+'<br>'+(eligible.length&&!c.auto&&!c.active&&!D.login.busy&&D.attempts<c.limit?'<button onclick="post(\'send-start\')">Запустить отклики · '+esc(enabled)+'</button> <small>По сохранённым настройкам, включая очередь</small> ':'')+'<button onclick="tab(3)">Настроить</button>'
  let out=''
- if(page===0)out=jobs.filter(x=>(!$('status').value||x.status===$('status').value)&&(x.title+' '+x.company+' '+D.names[x.id.split(':')[0]]+(x.id.startsWith('yj:')?' YoungJunior Young Junior':'')).toLowerCase().includes($('q').value.toLowerCase())).map(x=>'<section><div class=row><small>'+esc(D.names[x.id.split(':')[0]])+' · '+esc(x.company)+'</small><span>'+labels[x.status]+'</span></div><h3>'+(/^https:\/\//.test(x.url)?'<a target=_blank rel=noreferrer href="'+esc(x.url)+'">'+esc(x.title)+' ↗</a>':esc(x.title))+'</h3>'+(x.status==='sent'?'<p class=proof>Подтверждено · '+esc(x.updated.slice(0,19).replace('T',' '))+' МСК</p>':'')+esc(x.proof)+'<details><summary>Условия и письмо</summary><p>'+esc(x.notes)+'\n'+esc(x.message)+'</p></details>'+(x.status==='uncertain'?'<button data-resolve="'+esc(x.id)+'">Историю проверил(а), не повторять</button>':['queued','review'].includes(x.status)?'<button data-skip="'+esc(x.id)+'">Пропустить</button>':'')+'</section>').join('')||'<section>Вакансий по этим условиям пока нет. Проверь источники и настройки поиска.</section>'
+ if(page===0)out=jobs.filter(x=>(!$('status').value||x.status===$('status').value)&&(x.title+' '+x.company+' '+D.names[x.id.split(':')[0]]+(x.id.startsWith('yj:')?' YoungJunior Young Junior':'')).toLowerCase().includes($('q').value.toLowerCase())).map(x=>'<section><div class=row><small>'+esc(D.names[x.id.split(':')[0]])+' · '+esc(x.company)+'</small><span>'+labels[x.status]+'</span></div><h3>'+(/^https:\/\//.test(x.url)?'<a target=_blank rel=noreferrer href="'+esc(x.url)+'">'+esc(x.title)+' ↗</a>':esc(x.title))+'</h3>'+(x.status==='sent'?'<p class=proof>Подтверждено · '+esc(x.updated.slice(0,19).replace('T',' '))+' МСК</p>':'')+esc(x.proof) + (x.route?'<p class=proof>'+esc(x.route)+(x.original?' · <a target=_blank rel=noreferrer href="'+esc(x.original)+'">Открыть оригинал ↗</a>':'')+'</p>':'')+'<details><summary>Условия и письмо</summary><p>'+esc(x.notes)+'\n'+esc(x.message)+'</p></details>'+(x.status==='uncertain'?'<button data-resolve="'+esc(x.id)+'">Историю проверил(а), не повторять</button>':['queued','review'].includes(x.status)?'<button data-skip="'+esc(x.id)+'">Пропустить</button>':'')+'</section>').join('')||'<section>Вакансий по этим условиям пока нет. Проверь источники и настройки поиска.</section>'
  if(page===1)out=Object.entries(D.names).map(([k,v])=>{
  const list=jobs.filter(x=>x.id.startsWith(k+':')), sent=list.filter(x=>x.status==='sent'&&x.updated.startsWith(D.today)), uncertain=list.filter(x=>x.status==='uncertain'), logged=D.events.filter(x=>x.source===k)
- const can=['hh','habr','geek','sj','yj'].includes(k), on=c.sources.includes(k)
- const status=!on?'Выключено':!can?'Только просмотр':k==='yj'&&!eligible.some(x=>['hh','habr','geek'].includes(x))?'Нужна исходная площадка':!D.ready.includes(k)?k==='sj'?'Нужны ключи':'Для откликов нужен вход':uncertain.length?'Проверь историю':!c.auto?'Только поиск':!c.active?'На паузе':D.attempts>=c.limit?'Достигнут лимит':k==='yj'?'Через исходную площадку':'Автоотклики включены'
+ const via=['yj','gm','remotive'].includes(k), on=c.sources.includes(k)
+ const ready=via?eligible.some(x=>['hh','habr','geek'].includes(x)):D.ready.includes(k)
+ const status=!on?'Выключено':k==='mail'?'Только просмотр':D.attention[k]?'Нужен вход или проверка':uncertain.length?'Проверь историю':!c.auto?'Только поиск':!ready?via?'Подключи площадку отправки':k==='sj'?'Нужны ключи':'Для откликов нужен вход':!c.active?'На паузе':D.attempts>=c.limit?'Достигнут лимит':via?'Поиск оригиналов':'Автоотклики включены'
+ const matches=via?'<div>Проверено оригиналов за всё время · '+list.filter(x=>x.original).length+'</div>':''
  const info=logged[0], scan=logged.find(x=>/Найдено ссылок|Новых после фильтров|Новых в очереди/.test(x.detail))
- return '<section><div class=row><strong>'+esc(v)+'</strong><span>'+status+'</span></div><div class=stats>Сегодня, МСК · попыток '+D.counts[k]+' <strong>Подтверждено '+sent.length+'</strong></div>'+(uncertain.length?'<p>Без подтверждения за всё время · '+uncertain.length+'</p>':'')+(scan&&scan!==info?esc(scan.detail):'')+'<div class=detail>'+esc(info?info.at.slice(0,16).replace('T',' ')+' · '+info.detail:'Ещё не проверяли')+'</div><button data-board="'+k+'">Вакансии</button> <button data-confirmed="'+k+'">Все подтверждённые</button></section>'
- }).join('')+'<section><strong>getmatch · открыть на сайте</strong><p><a target=_blank rel=noreferrer href="https://getmatch.ru/vacancies/support_engineer">Support Engineering ↗</a> · <a target=_blank rel=noreferrer href="https://getmatch.ru/vacancies/dev_ops">DevOps ↗</a></p>Отклик вручную</section>'
+ return '<section><div class=row><strong>'+esc(v)+'</strong><span>'+status+'</span></div><div class=stats>Сегодня, МСК · попыток '+D.counts[k]+' <strong>Подтверждено '+sent.length+'</strong></div>'+matches+(D.attention[k]?'<p>'+esc(D.attention[k])+'</p>':'')+(uncertain.length?'<p>Без подтверждения за всё время · '+uncertain.length+'</p>':'')+(scan&&scan!==info?esc(scan.detail):'')+'<div class=detail>'+esc(info?info.at.slice(0,16).replace('T',' ')+' · '+info.detail:'Ещё не проверяли')+'</div><button data-board="'+k+'">Вакансии</button> <button data-confirmed="'+k+'">Все подтверждённые</button></section>'
+ }).join('')
  if(page===2)out=D.events.map(x=>'<section><small>'+esc(x.at.slice(0,19).replace('T',' '))+' · '+esc(D.names[x.source]||'Job Agent')+'</small><br>'+esc(x.detail)+'</section>').join('')||'Событий пока нет'
  if(!$('view').querySelector('details[open]')||page!==0)$('view').innerHTML=out
 }

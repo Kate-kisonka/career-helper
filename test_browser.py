@@ -369,44 +369,39 @@ class BrowserTests(unittest.TestCase):
         self.it_case()
         self.assertFalse(self.sent)
 
-    def yj_setup(self, name="Acme", direct=False):
-        import youngjunior as y
-        from datetime import datetime, timezone
-
-        data = {
-            "@type": "JobPosting",
-            "identifier": {"value": "33"},
-            "title": "IT Support L2",
-            "directApply": direct,
-            "hiringOrganization": {"name": name},
-            "datePosted": datetime.now(timezone.utc).isoformat(),
-            "jobLocation": {"address": {"addressLocality": "Москва"}},
-            "description": "Windows и Linux",
-        }
-        path = "/devops/jobs/33"
-        doc = (
-            '<script type="application/ld+json">'
-            + json.dumps(data)
-            + "</script><main><button onclick=\"location.href='https://hh.ru/vacancy/31?tracking=on'\">Откликнуться</button></main>"
-        )
-        self.page.route(
-            y.BASE + "/**",
-            lambda r: r.fulfill(
-                body="<meta charset=utf-8>" + doc, content_type="text/html"
+    def setup_origin(self, company="Acme", source="yj", description=None):
+        self.c.execute(
+            "insert into jobs(id,company,title,url,status,proof,description) values(?,?,?,?,?,?,?)",
+            (
+                source + ":33",
+                company,
+                "IT Support L2",
+                "https://youngjunior.ru/devops/jobs/33",
+                "review",
+                "",
+                description
+                or "Поддержка рабочих станций Windows, управление доступом сотрудников и настройка принтеров",
             ),
         )
-        e.s.store(self.c, y.candidate(data, path, self.cfg), 7)
+        self.c.commit()
         (e.j.ROOT / "hh-session").touch()
-        (e.j.ROOT / "yj-session").touch()
-        return self.c.execute("select * from jobs where id='yj:33'").fetchone()
+        self.page.route(
+            "**/search/**",
+            lambda r: r.fulfill(
+                content_type="text/html",
+                body='<a data-qa="serp-item__title" href="/vacancy/31">IT Support L2</a>',
+            ),
+        )
+        return self.c.execute(
+            "select * from jobs where id=?", (source + ":33",)
+        ).fetchone()
 
-    def test_yj_to_hh(self):
-        import youngjunior as y
+    def test_original_hh_no_aggregator_login(self):
+        import originals as o
 
-        row = self.yj_setup()
-        target = y.resolve(self.page, row)
-        self.assertEqual(target, ("hh:31", "https://hh.ru/vacancy/31"))
-        y.deliver(self.c, self.page, row, target, self.cfg)
+        row = self.setup_origin()
+        with patch.object(e.stop, "wait", return_value=False):
+            self.assertEqual(o.route(self.c, self.page, "hh", row, self.cfg), "matched")
         self.assertEqual(self.status(), "sent")
         self.assertEqual(e.count(self.c), 1)
         self.assertEqual(self.sent, ["Умею Windows"])
@@ -414,29 +409,158 @@ class BrowserTests(unittest.TestCase):
             tuple(self.c.execute("select * from yj_attempts").fetchone()),
             ("yj:33", "hh:31"),
         )
+        self.assertTrue(all(u.startswith("https://hh.ru/") for u in self.requests))
 
-    def test_yj_never_click_direct_submit(self):
-        import youngjunior as y
+    def test_mismatch_and_pause(self):
+        import originals as o
 
-        row = self.yj_setup(direct=True)
-        self.assertIsNone(y.resolve(self.page, row))
+        row = self.setup_origin(company="Other")
+        with patch.object(e.stop, "wait", return_value=False):
+            self.assertEqual(o.route(self.c, self.page, "hh", row, self.cfg), "miss")
+        self.assertFalse(self.sent)
         self.assertEqual(e.count(self.c), 0)
+        self.assertFalse(
+            o.same_description(row["description"], "Иная работа с Windows и Linux")
+        )
+        orig = ("hh:31", "https://hh.ru/vacancy/31")
+        self.requests.clear()
+        for cfg in [dict(auto=False), dict(active=False), dict(sources=["yj", "geek"])]:
+            d = self.cfg | cfg
+            self.c.execute("update settings set config=?", (json.dumps(d),))
+            self.c.commit()
+            o.deliver(self.c, self.page, row, orig, d)
+        self.assertFalse(self.requests)
 
-    def test_yj_wrong_company(self):
-        import youngjunior as y
+    def test_ambiguous_original(self):
+        import originals as o
 
-        row = self.yj_setup(name="Other")
-        y.deliver(self.c, self.page, row, y.resolve(self.page, row), self.cfg)
-        self.assertEqual(self.status(), "review")
+        row = self.setup_origin()
+        with (
+            patch.object(
+                o,
+                "lookup",
+                return_value={
+                    ("hh:1", "https://hh.ru/vacancy/1"),
+                    ("hh:2", "https://hh.ru/vacancy/2"),
+                },
+            ),
+            patch.object(o, "inspect_card", return_value=True),
+            patch.object(e.stop, "wait", return_value=False),
+        ):
+            self.assertEqual(
+                o.route(self.c, self.page, "hh", row, self.cfg), "ambiguous"
+            )
         self.assertFalse(self.sent)
 
-    def test_yj_disabled_destination(self):
-        import youngjunior as y
+    def test_search_only_original(self):
+        import originals as o
 
-        row = self.yj_setup()
-        cfg = self.cfg | dict(sources=["yj", "geek"])
+        row = self.setup_origin(source="gm")
+        cfg = self.cfg | dict(auto=False)
         self.c.execute("update settings set config=?", (json.dumps(cfg),))
         self.c.commit()
-        y.deliver(self.c, self.page, row, ("hh:31", "https://hh.ru/vacancy/31"), cfg)
-        self.assertFalse(self.requests)
+        with patch.object(e.stop, "wait", return_value=False):
+            self.assertEqual(o.route(self.c, self.page, "hh", row, cfg), "matched")
+        self.assertEqual(
+            self.c.execute("select link from originals").fetchone()[0],
+            "https://hh.ru/vacancy/31",
+        )
+        self.assertFalse(self.sent)
+
+    def test_reuse_live_profile(self):
+        def run():
+            with h.browser("habr") as p:
+                return id(p.context), threading.get_ident()
+
+        def launch(pw, site):
+            return pw.chromium.launch_persistent_context(
+                str(e.j.ROOT / "habr-profile"),
+                headless=True,
+                executable_path=os.getenv("CHROME_BIN")
+                or h.shutil.which("chromium")
+                or h.shutil.which("google-chrome-stable")
+                or h.shutil.which("chromium-browser"),
+            )
+
+        try:
+            with patch.object(h, "launch", side_effect=launch) as start:
+                first = h.submit("habr", run).result()
+                self.assertEqual(first, h.submit("habr", run).result())
+                self.assertEqual(start.call_count, 1)
+        finally:
+            h.submit("habr", h.close_session).result()
+
+    def test_original_it_boards(self):
+        import originals as o
+
+        desc = "Техническая поддержка Windows, управление правами пользователей и групп, настройка рабочих станций"
+        for site, host, path, markup in [
+            (
+                "habr",
+                "career.habr.com",
+                "/vacancies/871",
+                f'<article class=vacancy-show><div class=vacancy-header><h1>IT Support L2</h1>Москва</div><a class=link-comp href="/companies/test">Acme</a><div class=basic-section--appearance-vacancy-description><div class=style-ugc>{desc}</div></div>FORM</article>',
+            ),
+            (
+                "geek",
+                "geekjob.ru",
+                "/vacancy/" + "b" * 24,
+                f'<section class=vacancy-content><article class=vacancy><header><h1>IT Support L2</h1>Москва<div class=company-name><a href="/company/test">Acme</a></div></header></article><div class=description>{desc}</div><div id=respond>FORM</div></section>',
+            ),
+        ]:
+            with self.subTest(site=site):
+                for table in ("jobs", "attempts", "originals", "yj_attempts"):
+                    self.c.execute("delete from " + table)
+                self.sent.clear()
+                row = self.setup_origin(description=desc)
+                (e.j.ROOT / (site + "-session")).touch()
+
+                def serve(r):
+                    if r.request.url.endswith("/send"):
+                        self.sent.append(r.request.post_data)
+                        return r.fulfill(body="ok")
+                    if "/vacancies?" in r.request.url:
+                        body = f'<a class="title vacancy-card__title-link" href="{path}">IT Support L2</a>'
+                    else:
+                        form = """<form><textarea></textarea><button type=button onclick="fetch('/send',{method:'POST',body:document.querySelector('textarea').value}).then(()=>this.innerText='Отклик отправлен')">Отправить отклик</button></form>"""
+                        body = markup.replace(
+                            "FORM",
+                            "<strong>Вы уже откликнулись</strong>"
+                            if self.sent
+                            else form,
+                        )
+                    r.fulfill(
+                        body="<meta charset=utf-8>" + body, content_type="text/html"
+                    )
+
+                self.page.route(f"https://{host}/**", serve)
+                with patch.object(e.stop, "wait", return_value=False):
+                    self.assertEqual(
+                        o.route(self.c, self.page, site, row, self.cfg), "matched"
+                    )
+                self.assertEqual(self.sent, ["Умею Windows"])
+                self.assertEqual(self.status(), "sent")
+                self.assertEqual(e.count(self.c), 1)
+
+    def test_habr_sign_in_gate_pauses_one_site(self):
+        import it_boards as it
+
+        (e.j.ROOT / "habr-session").touch()
+        (e.j.ROOT / "hh-session").touch()
+        self.addCleanup(h.require_login, "habr", "")
+        try:
+            self.page.route(
+                "https://career.habr.com/**",
+                lambda r: r.fulfill(
+                    content_type="text/html",
+                    body="<meta charset=utf-8><h1>Вакансия</h1><button>Войти</button>",
+                ),
+            )
+            it.open_card(self.page, "habr", "https://career.habr.com/vacancies/44")
+            self.fail("Login gate ignored")
+        except h.AuthNeeded as ex:
+            h.require_login("habr", str(ex))
+        self.assertFalse(e.ready("habr"))
+        self.assertTrue(e.ready("hh"))
+        self.assertFalse(it.start_login("yj"))
         self.assertFalse(self.sent)

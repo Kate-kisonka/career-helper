@@ -13,6 +13,7 @@ names = {
     "habr": "Хабр Карьера",
     "geek": "GeekJob",
     "yj": "Young&Junior",
+    "gm": "getmatch",
     "sj": "SuperJob",
     "remotive": "Remotive",
     "mail": "Почтовые подписки",
@@ -30,7 +31,7 @@ defaults = dict(
     minimum=j.MIN_NET,
     skills=env("SKILLS", ""),
     letter=env("LETTER", ""),
-    sources=["hh", "habr", "geek", "yj"],
+    sources=["hh", "habr", "geek", "yj", "gm"],
 )
 
 
@@ -64,6 +65,17 @@ def init():
             if "yj" not in cfg["sources"]:
                 cfg["sources"].append("yj")
                 c.execute("update settings set config=? where id=1", (json.dumps(cfg),))
+        c.execute(
+            "create table if not exists originals(origin text primary key, target text, link text, detail text, checked text)"
+        )
+        if c.execute("insert or ignore into migrations values('direct-047')").rowcount:
+            cfg = config(c)
+            if "gm" not in cfg["sources"]:
+                cfg["sources"].append("gm")
+                c.execute("update settings set config=? where id=1", (json.dumps(cfg),))
+            c.execute(
+                "update jobs set proof='' where id like 'yj:%' and status='review' and proof='Переход к оригиналу не распознан. Проверьте вручную' and id not in (select id from attempts)"
+            )
         c.commit()
         return bool(fresh)
 
@@ -178,7 +190,7 @@ def board(c, src, cfg, a):
     return f"Новых в очереди: {n}"
 
 
-def scan(src, cfg):
+def scan(src, cfg, batches=None):
     if src == "hh":
         import hh_browser
 
@@ -188,8 +200,12 @@ def scan(src, cfg):
             args = SimpleNamespace(
                 days=7, pages=1, rss_url="https://career.habr.com/vacancies/rss"
             )
-            ids = []
-            if src == "yj":
+            ids = {} if src in ("yj", "gm", "remotive") else []
+            if src == "gm":
+                import getmatch
+
+                msg = getmatch.discover(c, a, cfg, stop, ids)
+            elif src == "yj":
                 import youngjunior
 
                 log(c, src, "Проверяю вакансии и стажировки…")
@@ -225,10 +241,14 @@ def scan(src, cfg):
                         "russia",
                     ):
                         continue
+                    if not x.get("publication_date") or not x.get("company_name"):
+                        continue
+                    key = "remotive:" + str(x["id"])
+                    ids[key] = ""
                     n += s.store(
                         c,
                         dict(
-                            id="remotive:" + str(x["id"]),
+                            id=key,
                             title=x["title"],
                             company=x["company_name"],
                             url=x["url"],
@@ -250,16 +270,22 @@ def scan(src, cfg):
                 else type(e).__name__
             )
         log(c, src, msg)
-        if src in ("habr", "geek", "yj") and not msg.startswith("Ошибка"):
+        if src in ("yj", "gm", "remotive") and not msg.startswith("Ошибка"):
+            if batches is not None:
+                batches[src] = ids
+            else:
+                import originals
+
+                originals.process(c, cfg, ids)
+        if src in ("habr", "geek") and not msg.startswith("Ошибка"):
             import it_boards, hh_browser
 
             try:
-                if src == "yj":
-                    youngjunior.process(c, cfg, ids)
-                else:
-                    it_boards.process(c, src, ids, cfg)
+                it_boards.process(c, src, ids, cfg)
             except Exception as ex:
                 c.rollback()
+                if isinstance(ex, hh_browser.AuthNeeded):
+                    hh_browser.require_login(src, str(ex))
                 log(
                     c,
                     src,
@@ -369,8 +395,8 @@ def ready(src):
     if src == "hh":
         import hh_browser
 
-        return hh_browser.linked()
-    if src in ("habr", "geek", "yj"):
+        return hh_browser.linked() and not hh_browser.blocked("hh")
+    if src in ("habr", "geek"):
         import it_boards
 
         return it_boards.linked(src)
@@ -412,8 +438,18 @@ def worker():
                 try:
                     j.MIN_NET = cfg["minimum"]
                     log(c, "agent", "Поиск начат")
+                    batches = {}
                     with ThreadPoolExecutor(6) as pool:
-                        futures = {k: pool.submit(scan, k, cfg) for k in cfg["sources"]}
+                        import hh_browser
+
+                        futures = {
+                            k: (
+                                hh_browser.submit(k, scan, k, cfg, batches)
+                                if k in hh_browser.locks
+                                else pool.submit(scan, k, cfg, batches)
+                            )
+                            for k in cfg["sources"]
+                        }
                         for src in ("sj",):
                             if (
                                 cfg["auto"]
@@ -425,6 +461,18 @@ def worker():
                     for k, future in futures.items():
                         if future.exception():
                             log(c, k, "Ошибка • " + type(future.exception()).__name__)
+                    if batches and not stop.is_set():
+                        import originals
+
+                        originals.process(
+                            c,
+                            cfg,
+                            {
+                                k: v
+                                for src in cfg["sources"]
+                                for k, v in batches.get(src, {}).items()
+                            },
+                        )
                     log(c, "agent", "Цикл завершён")
                 except Exception as e:
                     log(c, "agent", type(e).__name__)
@@ -454,6 +502,12 @@ def reserve(c, key, cfg, letter, expected, original=None):
     ).fetchone():
         c.rollback()
         return False
+    if c.execute(
+        "select 1 from jobs where status='uncertain' and id like ?",
+        ((original or key).split(":")[0] + ":%",),
+    ).fetchone():
+        c.rollback()
+        return False
     if c.execute("select 1 from attempts where id=?", (key,)).fetchone():
         c.rollback()
         return False
@@ -475,7 +529,7 @@ def reserve(c, key, cfg, letter, expected, original=None):
     if any(
         norm(other["company"]) + "|" + norm(other["title"]) == pair
         for other in c.execute(
-            "select company,title from jobs where id!=? and (status in ('sent','existing','uncertain') or id in (select id from attempts))",
+            "select company,title from jobs where id!=? and (status in ('sent','existing','uncertain','skipped') or id in (select id from attempts))",
             (key,),
         )
     ):

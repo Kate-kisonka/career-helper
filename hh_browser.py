@@ -2,7 +2,8 @@
 
 import os, re, threading, shutil
 from urllib.parse import urlencode, urlsplit, urljoin, parse_qs
-from contextlib import contextmanager, closing
+from contextlib import contextmanager, closing, suppress
+from concurrent.futures import ThreadPoolExecutor
 from playwright.sync_api import (
     sync_playwright,
     TimeoutError as BrowserTimeout,
@@ -12,7 +13,6 @@ import engine as e
 lock = threading.Lock()
 locks = {
     "hh": lock,
-    "yj": threading.Lock(),
     "habr": threading.Lock(),
     "geek": threading.Lock(),
 }
@@ -37,35 +37,106 @@ def linked():
 
 @contextmanager
 def browser(site="hh"):
-    with locks[site], sync_playwright() as pw:
-        path = (
-            os.getenv("CHROME_BIN")
-            or shutil.which("google-chrome-stable")
-            or shutil.which("chromium")
-            or shutil.which("chromium-browser")
-        )
-        ctx = pw.chromium.launch_persistent_context(
-            str(
-                (
-                    profile() if site == "hh" else e.j.ROOT / (site + "-profile")
-                ).resolve()
-            ),
-            executable_path=path,
-            headless=False,
-            chromium_sandbox=True,
-            locale="ru-RU",
-            accept_downloads=False,
-        )
+    with locks[site]:
+        if getattr(_local, "site", None) != site:
+            raise RuntimeError("Окно вызвано вне потока площадки")
+        ctx = getattr(_local, "ctx", None)
+        if ctx is not None:
+            try:
+                page = _local.page
+                if page.is_closed():
+                    page = ctx.pages[-1]
+                page.wait_for_timeout(1)
+            except Exception:
+                close_session()
+            else:
+                _local.page = page
+                yield page
+                return
+        pw = sync_playwright().start()
+        _local.driver = pw
         try:
-            p = ctx.pages[0] if ctx.pages else ctx.new_page()
-            p.set_default_timeout(6000)
-            yield p
-        finally:
-            if ctx.pages:
-                ctx.close()
+            ctx = launch(pw, site)
+            _local.ctx = ctx
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            page.set_default_timeout(6000)
+            _local.page = page
+        except Exception:
+            close_session()
+            raise
+        yield page
+
+
+def launch(pw, site):
+    path = (
+        os.getenv("CHROME_BIN")
+        or shutil.which("google-chrome-stable")
+        or shutil.which("chromium")
+        or shutil.which("chromium-browser")
+    )
+    ctx = pw.chromium.launch_persistent_context(
+        str((profile() if site == "hh" else e.j.ROOT / (site + "-profile")).resolve()),
+        executable_path=path,
+        headless=False,
+        chromium_sandbox=True,
+        locale="ru-RU",
+        accept_downloads=False,
+    )
+    return ctx
+
+
+# Playwright objects never cross thread boundaries. Retain session-only cookies
+# in Chromium itself, without reading, exporting or logging them.
+_pools = {site: ThreadPoolExecutor(1, thread_name_prefix=site) for site in locks}
+_local = threading.local()
+_attention = {}
+
+
+def submit(site, fn, *args):
+    def task():
+        _local.site = site
+        return fn(*args)
+
+    return _pools[site].submit(task)
+
+
+def close_session():
+    for key, method in (("ctx", "close"), ("driver", "stop")):
+        obj = getattr(_local, key, None)
+        if obj is not None:
+            with suppress(Exception):
+                getattr(obj, method)()
+            setattr(_local, key, None)
+    _local.page = None
+
+
+def shutdown():
+    cancel_requested.set()
+    e.stop.set()
+    for site in locks:
+        submit(site, close_session)
+    for pool in _pools.values():
+        pool.shutdown(wait=True)
+
+
+def blocked(site):
+    with control:
+        return _attention.get(site, "")
+
+
+def require_login(site, msg):
+    with control:
+        if msg:
+            _attention[site] = msg
+        else:
+            _attention.pop(site, None)
 
 
 class Halt(Exception):
+    pass
+
+
+class AuthNeeded(Halt):
     pass
 
 
@@ -79,12 +150,14 @@ def check(p):
         WALL.search(p.locator("body").inner_text())
         or p.locator('iframe[src*="captcha"]:visible').count()
     ):
-        raise Halt("HH запросил проверку или ограничил доступ. Откройте вход заново")
+        raise AuthNeeded(
+            "HH запросил проверку или ограничил доступ. Откройте вход заново"
+        )
     if (
         "/login" in u.path
         or p.locator('[data-qa="login-input-username"]:visible').count()
     ):
-        raise Halt("Нужен вход в HH")
+        raise AuthNeeded("Нужен вход в HH")
 
 
 def visit(p, url):
@@ -195,7 +268,7 @@ def start_login():
         finish_requested.clear()
         cancel_requested.clear()
         _state("starting", "Открываю отдельное окно HH…")
-        threading.Thread(target=login, daemon=True).start()
+        submit("hh", login)
         return True
 
 
@@ -331,7 +404,13 @@ def login():
     result = "Не удалось начать вход."
     try:
         with browser() as p:
+            if blocked("hh") and hh_url(p.url):
+                p.bring_to_front()
             phase, result = interact(p)
+            if phase == "ok":
+                require_login("hh", "")
+            elif phase == "cancelled":
+                close_session()
     except Exception as exc:
         if phase != "ok":
             result = "Вход не завершён. " + error_hint(exc)
@@ -443,7 +522,7 @@ def respond(c, p, key, v, cfg, original=None):
         return update(c, key, "review", "Внешняя или неизвестная форма")
     visit(p, dest)
     if p.get_by_role("button", name=re.compile(r"^Войти\s+с\s+паролем$", re.I)).count():
-        raise Halt("Войдите в HH через настройки агента")
+        raise AuthNeeded("Войдите в HH через настройки агента")
     region_guard(p)
     if applied(p):
         update(c, key, "existing", "Отклик уже был")
@@ -502,7 +581,7 @@ def respond(c, p, key, v, cfg, original=None):
     if urlsplit(p.url).path.rstrip("/") != "/vacancy/" + num or not applied(p):
         raise Halt("Отклик не подтверждён на странице вакансии. Отправка остановлена")
     update(c, key, "sent", "HH • подтверждено при повторном открытии " + url)
-    e.log(c, "yj" if original else "hh", "Подтверждён отклик HH " + num)
+    e.log(c, key.split(":")[0], "Подтверждён отклик HH " + num)
 
 
 def run(c, cfg, p):
@@ -609,6 +688,8 @@ def run(c, cfg, p):
 def cycle(cfg):
     with closing(e.db()) as c:
         try:
+            if blocked("hh"):
+                raise Halt(blocked("hh"))
             if cfg["auto"] and not linked():
                 raise Halt("Откройте вход в HH из настроек")
             if c.execute(
@@ -626,6 +707,8 @@ def cycle(cfg):
             )
         except Exception as exc:
             c.rollback()
+            if isinstance(exc, AuthNeeded):
+                require_login("hh", str(exc))
             e.log(
                 c,
                 "hh",

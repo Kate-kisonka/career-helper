@@ -4,7 +4,6 @@ import json
 import re
 from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
-from urllib.parse import urlsplit
 
 import requests
 
@@ -16,15 +15,11 @@ FEEDS = (
     "/devops/jobs",
     "/devops/internships",
     "/skills/linux",
+    "/skills/sql",
     "/location/moscow",
     "/location/remote",
 )
 CARD = re.compile(r"/[a-z0-9-]+/jobs/([0-9]{1,14})")
-TARGETS = {
-    "hh": ("hh.ru", r"/vacancy/([0-9]+)"),
-    "habr": ("career.habr.com", r"/vacancies/([0-9]+)"),
-    "geek": ("geekjob.ru", r"/vacancy/([0-9a-f]{24})"),
-}
 
 
 class Listings(HTMLParser):
@@ -76,7 +71,7 @@ def timestamp(value):
     return date if date.tzinfo else date.replace(tzinfo=UTC)
 
 
-def candidate(d, path, cfg):
+def candidate(d, path, cfg, *, getmatch_id=None):
     now = datetime.now(UTC)
     if not now - timedelta(days=7) <= timestamp(d["datePosted"]) <= now:
         return
@@ -139,8 +134,8 @@ def candidate(d, path, cfg):
                 "gross": None,
             }
     return {
-        "id": "yj:" + CARD.fullmatch(path)[1],
-        "url": BASE + path,
+        "id": "gm:" + getmatch_id if getmatch_id else "yj:" + CARD.fullmatch(path)[1],
+        "url": "https://getmatch.ru" + path if getmatch_id else BASE + path,
         "title": title,
         "company": company,
         "description": desc,
@@ -148,6 +143,24 @@ def candidate(d, path, cfg):
         "area": "Удалённо" if remote else "Москва",
         "salary": pay,
     }
+
+
+def publisher(doc):
+    # Only the visible attribution, never a gated outbound link.
+    visible = re.sub(
+        r"<(script|style)\b.*?</\1>", " ", doc, flags=re.IGNORECASE | re.DOTALL
+    )
+    m = re.search(
+        r"эту вакансию мы нашли в\s+(hh\.ru|habr career|хабр карьера|career\.habr\.com|geekjob(?:\.ru)?)\b",
+        " ".join(sources.clean(visible).lower().split()),
+        re.IGNORECASE,
+    )
+    if m:
+        name = m[1].lower()
+        return (
+            "hh" if name == "hh.ru" else "geek" if name.startswith("geek") else "habr"
+        )
+    return ""
 
 
 def discover(c, session, cfg, stop, ids):
@@ -194,12 +207,12 @@ def discover(c, session, cfg, stop, ids):
         ):
             continue
         try:
-            d = posting(page(path), num)
+            doc = page(path)
+            d = posting(doc, num)
             job = candidate(d, path, cfg)
             if job:
                 added += sources.store(c, job, 7)
-                if d.get("directApply") is False:
-                    ids.append(job["id"])
+                ids[job["id"]] = publisher(doc)
         except (
             requests.RequestException,
             ValueError,
@@ -213,191 +226,3 @@ def discover(c, session, cfg, stop, ids):
         if stop.wait(0.5):
             return "Поиск остановлен"
     return f"Уникальных ссылок — {len(links)}. Новых после фильтров — {added}. Ошибок загрузки — {failures}."
-
-
-def destination(url):
-    """Reconstruct a canonical vacancy URL, dropping all tracking data."""
-    u = urlsplit(url)
-    if u.scheme != "https":
-        return
-    for src, (host, pattern) in TARGETS.items():
-        if u.netloc != host and not (
-            src == "hh" and re.fullmatch(r"[a-z0-9-]+\.hh\.ru", u.netloc)
-        ):
-            continue
-        match = re.fullmatch(pattern, u.path.rstrip("/"))
-        if match:
-            return src + ":" + match[1], "https://" + host + match[0]
-
-
-def needs_login(p):
-    return (
-        p.get_by_role(
-            "button", name=re.compile(r"^(?:menu\s+)?Войти$", re.IGNORECASE)
-        ).first.is_visible()
-        or p.locator("#sofi-login-title:visible").count() > 0
-    )
-
-
-def resolve(p, row):
-    """Follow only a non-direct posting's regular Apply button, never an ad."""
-    import hh_browser as h
-
-    path = urlsplit(row["url"]).path
-    if row["url"] != BASE + path or not CARD.fullmatch(path):
-        return
-    r = p.goto(row["url"], wait_until="domcontentloaded", timeout=25000)
-    if not r or r.status != 200 or p.url != row["url"]:
-        return
-    data = posting(p.content(), row["id"].split(":")[1])
-    if (
-        data.get("directApply") is not False
-        or jobs.norm(data["title"]) != jobs.norm(row["title"])
-        or jobs.norm(data["hiringOrganization"]["name"]) != jobs.norm(row["company"])
-    ):
-        return
-    # A restored session may replace the server-rendered sign-in button.
-    if needs_login(p):
-        p.wait_for_timeout(1500)
-    if needs_login(p) or h.WALL.search(p.locator("body").inner_text()):
-        raise h.Halt("Повторите вход в Young&Junior")
-    button = p.locator("main button:visible").filter(
-        has_text=re.compile(r"^\s*Откликнуться\s*$")
-    )
-    if button.count() != 1:
-        return
-    old = list(p.context.pages)
-    button.click()
-    try:
-        for _ in range(24):
-            for tab in p.context.pages:
-                if tab == p or tab not in old:
-                    result = destination(tab.url)
-                    if result:
-                        return result
-            if p.is_closed():
-                return
-            if p.url.startswith(BASE + "/"):
-                if needs_login(p):
-                    raise h.Halt("Повторите вход в Young&Junior")
-                for link in p.locator('[role="dialog"] a[href]:visible').all():
-                    result = destination(link.get_attribute("href") or "")
-                    if result:
-                        return result
-            p.wait_for_timeout(250)
-    finally:
-        for tab in p.context.pages:
-            if tab not in old:
-                tab.close()
-
-
-def deliver(c, p, row, target, cfg):
-    import engine as e
-    import hh_browser as h
-    import it_boards
-
-    native, url = target
-    src = native.split(":")[0]
-    key = row["id"]
-    if (
-        not h.current(c, cfg)
-        or not cfg["auto"]
-        or src not in cfg["sources"]
-        or "yj" not in cfg["sources"]
-        or not e.ready(src)
-        or destination(url) != target
-    ):
-        return
-    if c.execute(
-        "select 1 from jobs where status='uncertain' and (id like ? or id like 'yj:%')",
-        (src + ":%",),
-    ).fetchone():
-        raise h.Halt("Проверьте попытку без подтверждения")
-    if c.execute(
-        "select 1 from jobs where id=? and status not in ('queued','review')", (native,)
-    ).fetchone():
-        return h.update(c, key, "review", "Уже обработано на исходной площадке")
-    if src != "hh":
-        return it_boards.application(c, p, row, cfg, original=target)
-    h.visit(p, url)
-    if destination(p.url) != target:
-        return h.update(c, key, "review", "Изменился адрес вакансии")
-    v = h.vacancy(p)
-    if e.norm(v["name"]) != e.norm(row["title"]) or e.norm(
-        v["employer"]["name"]
-    ) != e.norm(row["company"]):
-        return h.update(
-            c, key, "review", "Должность или работодатель не совпадают с HH"
-        )
-    why = e.reason(v, cfg)
-    if why:
-        return h.update(c, key, "review", why)
-    h.respond(c, p, key, v, cfg, original=native)
-
-
-def process(c, cfg, ids):
-    import engine as e
-    import hh_browser as h
-
-    if not cfg["active"] or not cfg["auto"] or not e.ready("yj"):
-        return
-    enabled = {s for s in TARGETS if s in cfg["sources"] and e.ready(s)}
-    if not enabled:
-        return e.log(c, "yj", "Подключите и выберите исходную площадку")
-
-    def running():
-        return h.current(c, cfg) and e.count(c) < cfg["limit"]
-
-    def pending(key):
-        return c.execute(
-            "select * from jobs where id=? and status='review' and proof='' and not exists(select 1 from attempts where id=jobs.id)",
-            (key,),
-        ).fetchone()
-
-    if c.execute(
-        "select 1 from jobs where id like 'yj:%' and status='uncertain'"
-    ).fetchone():
-        return e.log(c, "yj", "Сверьте прошлую попытку с историей исходной площадки")
-    if not running() or not any(pending(k) for k in ids):
-        return
-    groups = {}
-    with h.browser("yj") as p:
-        for key in ids:
-            if not running():
-                return
-            row = pending(key)
-            if not row:
-                continue
-            target = resolve(p, row)
-            if not target:
-                h.update(
-                    c,
-                    key,
-                    "review",
-                    "Переход к оригиналу не распознан. Проверьте вручную",
-                )
-                continue
-            site = target[0].split(":")[0]
-            if site in enabled:
-                groups.setdefault(site, []).append((key, target))
-            else:
-                e.log(c, "yj", "Нужен вход и выбор площадки • " + e.names[site])
-            if e.stop.wait(1):
-                return
-    for src, items in groups.items():
-        if not running():
-            return
-        with h.browser(src) as p:
-            for key, target in items:
-                if not running():
-                    return
-                row = pending(key)
-                if row:
-                    e.log(
-                        c,
-                        "yj",
-                        "Проверяю оригинал • " + e.names[src] + " • " + row["company"],
-                    )
-                    deliver(c, p, row, target, cfg)
-                    if e.stop.wait(2):
-                        return

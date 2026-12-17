@@ -1,6 +1,6 @@
 """IT boards. Only submit a recognised on-site form in the user's own profile."""
 
-import re, threading, requests
+import re, requests
 from datetime import datetime, timedelta
 from urllib.parse import urlsplit, urljoin
 from contextlib import closing
@@ -9,11 +9,10 @@ import engine as e
 import hh_browser as h
 from sources import clean, store
 
-HOST = {"yj": "youngjunior.ru", "habr": "career.habr.com", "geek": "geekjob.ru"}
+HOST = {"habr": "career.habr.com", "geek": "geekjob.ru"}
 START = {
-    "yj": "https://youngjunior.ru/devops/jobs",
     "habr": "https://career.habr.com/vacancies",
-    "geek": "https://geekjob.ru/signin",
+    "geek": "https://geekjob.ru/vacancies",
 }
 PATH = {"habr": r"/vacancies/[0-9]+", "geek": r"/vacancy/[a-f0-9]{24}"}
 FORM = {
@@ -28,7 +27,7 @@ SEND = re.compile(r"^(?:Отправить (?:отклик|резюме)|Отк�
 
 
 def linked(src):
-    return (e.j.ROOT / (src + "-session")).is_file()
+    return not h.blocked(src) and (e.j.ROOT / (src + "-session")).is_file()
 
 
 def same(url, src):
@@ -40,13 +39,9 @@ def login(src):
     result = "Вход не завершён"
     try:
         with h.browser(src) as p:
-            p.goto(START[src], wait_until="domcontentloaded", timeout=30000)
-            if src == "yj":
-                button = p.locator("header button:visible").filter(
-                    has_text=re.compile(r"^\s*Войти\s*$", re.I)
-                )
-                if button.count() == 1:
-                    button.click()
+            p.bring_to_front()
+            if not (src == "habr" and urlsplit(p.url).hostname == "account.habr.com"):
+                p.goto(START[src], wait_until="domcontentloaded", timeout=30000)
             prompt = (
                 "Войди в "
                 + e.names[src]
@@ -61,15 +56,17 @@ def login(src):
                 if h.finish_requested.is_set():
                     h.finish_requested.clear()
                     tab = next((t for t in reversed(tabs) if same(t.url, src)), None)
-                    if src == "yj" and tab:
-                        import youngjunior
-
-                        if (
-                            youngjunior.needs_login(tab)
-                            or not tab.locator("main h1:visible").count()
-                        ):
-                            h._state("waiting", prompt)
-                            continue
+                    if any(
+                        urlsplit(t.url).hostname == "account.habr.com" for t in tabs
+                    ) and (
+                        not tab
+                        or tab.get_by_text("Войти", exact=True).first.is_visible()
+                    ):
+                        h._state(
+                            "waiting",
+                            "Хабр просит завершить вход. После проверки вернись на Хабр Карьеру.",
+                        )
+                        continue
                     if (
                         not tab
                         or tab.get_by_text(
@@ -80,6 +77,7 @@ def login(src):
                         h._state("waiting", prompt)
                         continue
                     (e.j.ROOT / (src + "-session")).write_text("confirmed")
+                    h.require_login(src, "")
                     outcome, result = (
                         "ok",
                         "Профиль сохранён. Доступ проверяется при открытии вакансии.",
@@ -88,6 +86,7 @@ def login(src):
                 tabs[-1].wait_for_timeout(300)
             else:
                 outcome, result = "cancelled", "Вход отменён"
+                h.close_session()
     except Exception as exc:
         result = h.error_hint(exc)
     finally:
@@ -104,7 +103,7 @@ def start_login(src):
         h.finish_requested.clear()
         h.cancel_requested.clear()
         h._state("starting", "Открываю " + e.names[src] + "…")
-        threading.Thread(target=login, args=(src,), daemon=True).start()
+        h.submit(src, login, src)
         return True
 
 
@@ -132,7 +131,7 @@ def geek_jobs(doc):
         if today - stamp > timedelta(days=7):
             continue
         title = clean(a[2])
-        company = clean(b[1])
+        company = re.sub(r"^[aа]гентство\s+", "", clean(b[1]), flags=re.I)
         location = (
             clean(block.split("</a>")[0])
             + " "
@@ -216,6 +215,10 @@ def open_card(p, src, url):
         raise h.Halt(
             "Не удалось открыть вакансию • HTTP " + str(r.status if r else "—")
         )
+    if urlsplit(p.url).hostname == "account.habr.com" or (
+        same(p.url, src) and urlsplit(p.url).path.startswith("/signin")
+    ):
+        raise h.AuthNeeded("Площадка запросила повторный вход")
     if p.url.rstrip("/") != url.rstrip("/"):
         raise h.Halt("Переадресация. Проверь вход на площадку")
     p.locator("h1").first.wait_for(timeout=7000)
@@ -228,9 +231,9 @@ def gate(p, src):
         or p.locator('#guest-response:visible, iframe[src*="captcha"]:visible').count()
         or h.WALL.search(p.locator("body").inner_text())
     ):
-        raise h.Halt("Нужен вход или проверка сайта. Открой вход из настроек")
+        raise h.AuthNeeded("Нужен вход или проверка сайта. Открой вход из настроек")
     if p.get_by_text(re.compile("^(Войти|Войти / Регистрация)$")).first.is_visible():
-        raise h.Halt("Сессия недоступна. Повтори вход в настройках")
+        raise h.AuthNeeded("Сессия недоступна. Повтори вход в настройках")
 
 
 def confirmed(p, src):
@@ -240,6 +243,18 @@ def confirmed(p, src):
         else "#respond, article.vacancy"
     )
     return any(node.is_visible() for node in p.locator(scope).get_by_text(DONE).all())
+
+
+def details(p, src):
+    if src == "habr":
+        company = h.text(p, 'article.vacancy-show a.link-comp[href^="/companies/"]')
+        desc = h.text(p, ".basic-section--appearance-vacancy-description .style-ugc")
+        head = h.text(p, ".vacancy-header")
+    else:
+        company = h.text(p, 'article.vacancy .company-name a[href^="/company/"]')
+        desc = h.text(p, ".vacancy-content .description")
+        head = h.text(p, "article.vacancy header")
+    return h.text(p, "h1"), company, desc, head
 
 
 def application(c, p, row, cfg, original=None):
@@ -257,14 +272,12 @@ def application(c, p, row, cfg, original=None):
         return review("Название не совпадает")
     if confirmed(p, src):
         return h.update(c, key, "existing", "Площадка показывает прежний отклик")
-    if src == "habr":
-        company = h.text(p, 'article.vacancy-show a.link-comp[href^="/companies/"]')
-        desc = h.text(p, ".basic-section--appearance-vacancy-description .style-ugc")
-        head = h.text(p, ".vacancy-header")
-    else:
-        company = h.text(p, 'article.vacancy .company-name a[href^="/company/"]')
-        desc = h.text(p, ".vacancy-content .description")
-        head = h.text(p, "article.vacancy header")
+    _, company, desc, head = details(p, src)
+    if original:
+        from originals import matches
+
+        if not matches(row, title, company, desc):
+            return review("Текст вакансии изменился")
     if not company or e.norm(company) != e.norm(row["company"]):
         return review("Проверь работодателя")
     if re.search(
@@ -378,7 +391,7 @@ def application(c, p, row, cfg, original=None):
     h.update(c, key, "sent", "Подтверждение на странице вакансии • " + url)
     e.log(
         c,
-        "yj" if original else src,
+        key.split(":")[0],
         "Подтверждён отклик • " + e.names[src] + " • " + company + " • " + title,
     )
 
